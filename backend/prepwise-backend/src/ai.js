@@ -1,9 +1,7 @@
-// Scores one interview answer. Works with Gemini (free tier) or Claude.
-// Which one is used:
-//   LLM_PROVIDER=gemini  -> uses GEMINI_API_KEY
-//   LLM_PROVIDER=claude  -> uses ANTHROPIC_API_KEY
-//   (not set)            -> uses whichever key exists, Gemini first
-// If there is no key, or the AI call fails, a simple fallback scorer is used.
+// Scores one interview answer using AI, with automatic backups.
+// Order of providers: the one named in LLM_PROVIDER first, then the others that have a key in .env.
+//   gemini -> GEMINI_API_KEY   groq -> GROQ_API_KEY   claude -> ANTHROPIC_API_KEY
+// If every provider fails (or no key exists), a simple built-in scorer is used so the app never breaks.
 
 function fallback(answer) {
   const w = answer.trim().split(/\s+/).filter(Boolean).length
@@ -26,23 +24,23 @@ const SYSTEM =
 const userPrompt = ({ role, level, question, answer }) =>
   `Role: ${role}\nDifficulty: ${level}\n<question>${question}</question>\n<answer>${answer}</answer>`
 
-async function geminiOnce(model, { role, level, question, answer }) {
+const sleep = (ms) => new Promise((res) => setTimeout(res, ms))
+
+async function gemini(args) {
+  const model = process.env.GEMINI_MODEL || 'gemini-3.8-flash'
   const started = Date.now()
   const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-goog-api-key': process.env.GEMINI_API_KEY },
     body: JSON.stringify({
       systemInstruction: { parts: [{ text: SYSTEM }] },
-      contents: [{ role: 'user', parts: [{ text: userPrompt({ role, level, question, answer }) }] }],
-      generationConfig: {
-        responseMimeType: 'application/json',
-        thinkingConfig: { thinkingLevel: 'low' },
-      },
+      contents: [{ role: 'user', parts: [{ text: userPrompt(args) }] }],
+      generationConfig: { responseMimeType: 'application/json', thinkingConfig: { thinkingLevel: 'low' } },
     }),
-    signal: AbortSignal.timeout(25000),
+    signal: AbortSignal.timeout(20000),
   })
   const data = await r.json().catch(() => ({}))
-  console.log(`Gemini ${model} responded in ${Date.now() - started} ms (HTTP ${r.status})`)
+  console.log(`Gemini ${model}: HTTP ${r.status} in ${Date.now() - started} ms`)
   if (!r.ok) {
     const err = new Error(`Gemini HTTP ${r.status}: ${data?.error?.message || 'request failed'}`)
     err.status = r.status
@@ -51,27 +49,34 @@ async function geminiOnce(model, { role, level, question, answer }) {
   return data?.candidates?.[0]?.content?.parts?.[0]?.text ?? ''
 }
 
-// Retries when Google is busy (503/429) or slow, then tries an optional backup model.
-async function callGemini(args) {
-  const models = [process.env.GEMINI_MODEL || 'gemini-3.8-flash', process.env.GEMINI_FALLBACK_MODEL].filter(Boolean)
-  let lastErr
-  for (const model of models) {
-    for (let attempt = 1; attempt <= 3; attempt++) {
-      try {
-        return await geminiOnce(model, args)
-      } catch (e) {
-        lastErr = e
-        const retryable = e.status === 503 || e.status === 429 || e.name === 'TimeoutError'
-        if (!retryable) throw e
-        console.warn(`Gemini ${model} busy (attempt ${attempt}/3), retrying...`)
-        await new Promise((res) => setTimeout(res, attempt * 1500))
-      }
-    }
+async function groq(args) {
+  const model = process.env.GROQ_MODEL || 'llama-3.3-70b-versatile'
+  const started = Date.now()
+  const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${process.env.GROQ_API_KEY}` },
+    body: JSON.stringify({
+      model,
+      temperature: 0.3,
+      response_format: { type: 'json_object' },
+      messages: [
+        { role: 'system', content: SYSTEM },
+        { role: 'user', content: userPrompt(args) },
+      ],
+    }),
+    signal: AbortSignal.timeout(20000),
+  })
+  const data = await r.json().catch(() => ({}))
+  console.log(`Groq ${model}: HTTP ${r.status} in ${Date.now() - started} ms`)
+  if (!r.ok) {
+    const err = new Error(`Groq HTTP ${r.status}: ${data?.error?.message || 'request failed'}`)
+    err.status = r.status
+    throw err
   }
-  throw lastErr
+  return data?.choices?.[0]?.message?.content ?? ''
 }
 
-async function callClaude({ role, level, question, answer }) {
+async function claude(args) {
   const r = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-api-key': process.env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' },
@@ -79,41 +84,68 @@ async function callClaude({ role, level, question, answer }) {
       model: process.env.CLAUDE_MODEL || 'claude-sonnet-5-5',
       max_tokens: 400,
       system: SYSTEM,
-      messages: [{ role: 'user', content: userPrompt({ role, level, question, answer }) }],
+      messages: [{ role: 'user', content: userPrompt(args) }],
     }),
-    signal: AbortSignal.timeout(30000),
+    signal: AbortSignal.timeout(20000),
   })
   const data = await r.json().catch(() => ({}))
-  if (!r.ok) throw new Error(`Claude HTTP ${r.status}: ${data?.error?.message || 'request failed'}`)
+  if (!r.ok) {
+    const err = new Error(`Claude HTTP ${r.status}: ${data?.error?.message || 'request failed'}`)
+    err.status = r.status
+    throw err
+  }
   return data?.content?.[0]?.text ?? ''
 }
 
-function pickProvider() {
+const PROVIDERS = {
+  gemini: { key: 'GEMINI_API_KEY', call: gemini },
+  groq: { key: 'GROQ_API_KEY', call: groq },
+  claude: { key: 'ANTHROPIC_API_KEY', call: claude },
+}
+
+// Providers that have a key, with the preferred one first
+function providerOrder() {
   const want = (process.env.LLM_PROVIDER || '').toLowerCase()
-  if (want === 'gemini' && process.env.GEMINI_API_KEY) return 'gemini'
-  if (want === 'claude' && process.env.ANTHROPIC_API_KEY) return 'claude'
-  if (!want && process.env.GEMINI_API_KEY) return 'gemini'
-  if (!want && process.env.ANTHROPIC_API_KEY) return 'claude'
-  return null
+  const names = Object.keys(PROVIDERS).filter((n) => process.env[PROVIDERS[n].key])
+  return names.sort((a, b) => (a === want ? -1 : b === want ? 1 : 0))
+}
+
+// One retry only when the provider is busy (503/429) or slow, then move to the next provider
+async function tryProvider(name, args) {
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      return await PROVIDERS[name].call(args)
+    } catch (e) {
+      const retryable = e.status === 503 || e.status === 429 || e.name === 'TimeoutError'
+      if (!retryable || attempt === 2) throw e
+      console.warn(`${name} busy, retrying once...`)
+      await sleep(1500)
+    }
+  }
+}
+
+function parseScore(text) {
+  const cleaned = text.replace(/```json|```/g, '').trim()
+  const j = JSON.parse(cleaned.slice(cleaned.indexOf('{'), cleaned.lastIndexOf('}') + 1))
+  const score = Math.min(10, Math.max(1, Math.round(Number(j.score) * 10) / 10))
+  if (!Number.isFinite(score)) throw new Error('AI returned an invalid score')
+  return { score, good: String(j.good), better: String(j.better), source: 'ai' }
 }
 
 export async function evaluate({ role, level, question, answer }) {
-  const provider = pickProvider()
-  if (!provider) {
-    console.warn('No AI key found for the chosen provider, using fallback scorer. Check your .env file.')
+  const order = providerOrder()
+  if (!order.length) {
+    console.warn('No AI key found in .env, using the simple built-in scorer.')
     return fallback(answer)
   }
-  try {
-    const text = provider === 'gemini'
-      ? await callGemini({ role, level, question, answer })
-      : await callClaude({ role, level, question, answer })
-    const cleaned = text.replace(/```json|```/g, '').trim()
-    const j = JSON.parse(cleaned.slice(cleaned.indexOf('{'), cleaned.lastIndexOf('}') + 1))
-    const score = Math.min(10, Math.max(1, Math.round(Number(j.score) * 10) / 10))
-    if (!Number.isFinite(score)) throw new Error('AI returned an invalid score')
-    return { score, good: String(j.good), better: String(j.better), source: 'ai' }
-  } catch (e) {
-    console.error(`AI scoring failed (${provider}), using fallback:`, e.message)
-    return fallback(answer)
+  for (const name of order) {
+    try {
+      const result = parseScore(await tryProvider(name, { role, level, question, answer }))
+      return { ...result, provider: name }
+    } catch (e) {
+      console.error(`AI scoring failed (${name}): ${e.message}`)
+    }
   }
+  console.error('All AI providers failed, using the simple built-in scorer.')
+  return fallback(answer)
 }
